@@ -8,6 +8,15 @@ FROM node:20-slim AS builder
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
+# NEXT_PUBLIC_* are inlined at build time. These Firebase values are NOT secrets (a browser
+# key restricted to firestore.googleapis.com; NEXT_PUBLIC_* ship to the client regardless),
+# so they are safe as build-arg defaults. Override via --build-arg for another project.
+ARG NEXT_PUBLIC_FIREBASE_API_KEY
+ARG NEXT_PUBLIC_FIREBASE_PROJECT_ID=breach-range-1031
+ARG NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=breach-range-1031.firebaseapp.com
+ENV NEXT_PUBLIC_FIREBASE_API_KEY=$NEXT_PUBLIC_FIREBASE_API_KEY \
+    NEXT_PUBLIC_FIREBASE_PROJECT_ID=$NEXT_PUBLIC_FIREBASE_PROJECT_ID \
+    NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=$NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN
 RUN npm run build
 
 FROM node:20-slim AS runner

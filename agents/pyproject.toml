@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "ADK multi-agent system for the Breach & Patch Range"
 requires-python = ">=3.11"
 dependencies = [
-    "google-adk>=1.0.0",
+    "google-adk[bigquery-analytics,gcp,otel-gcp]>=2.9.2,<3.0.0",
     "google-cloud-firestore>=2.16.0",
     "google-cloud-storage>=2.16.0",
     "google-cloud-resource-manager>=1.12.0",
@@ -12,6 +12,12 @@ dependencies = [
     "google-cloud-compute>=1.19.0",
     "google-api-python-client>=2.130.0",
     "pydantic>=2.7.0",
+    "opentelemetry-resourcedetector-gcp<=1.12.0a0",
+    "gcsfs>=2026.10.0",
+    "a2a-sdk[http-server]>=1.0,<2",
+    "aiohttp>=3.13.4",
+    "google-cloud-agentplatform[adk]>=2.6.0",
+    "google-cloud-aiplatform>=2.6.0",
 ]
 
 [project.optional-dependencies]

@@ -1,0 +1,16 @@
+# Range engine (Cloud Run) deps — the privileged execution service. It also runs the
+# agentic mode's Gemini agents (breach_range/agentic) for the dashboard's step buttons.
+# Versions track agents/pyproject.toml and agents/uv.lock.
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pydantic>=2.7.0
+google-auth>=2.30
+google-api-python-client>=2.130.0
+google-cloud-firestore>=2.16.0
+google-cloud-storage>=2.16.0
+google-cloud-resource-manager>=1.12.0
+google-cloud-iam>=2.15.0
+google-cloud-compute>=1.19.0
+google-adk==2.12.0
+google-genai==2.32.0
+requests>=2.32

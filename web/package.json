@@ -9,15 +9,16 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@ag-ui/client": "0.0.59",
     "@copilotkit/react-core": "1.73.2",
     "@copilotkit/runtime": "1.73.2",
-    "@ag-ui/client": "0.0.59",
     "@fontsource-variable/atkinson-hyperlegible-next": "^5.3.0",
     "@fontsource-variable/newsreader": "^5.3.0",
     "clsx": "^2.1.1",
     "cytoscape": "^3.30.0",
     "firebase": "^13.0.0",
     "firebase-admin": "^13.10.0",
+    "google-auth-library": "10.9.1",
     "hono": "^4",
     "lucide-react": "^0.577.0",
     "next": "16.1.1",

@@ -14,11 +14,13 @@ Endpoints (all return the current state as JSON):
   POST /step    run the next agent
   POST /round   run the current round up to the approval gate
   POST /reset   clear the log, restore the lit sandbox, start again
+  POST /teardown  destroy every sandbox resource (the cost kill switch), then clear the board
 """
 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -30,6 +32,10 @@ from breach_range.referee.agent import run_referee
 from breach_range.defender.agent import propose, apply as defender_apply
 
 STEP_COUNT = 4  # recon, attacker, referee, defender (propose -> approve -> apply)
+
+# "agentic" (default): each step runs a Gemini agent that chooses its own tool calls
+# (breach_range/agentic). "deterministic": the fixed-logic agents, as a fallback.
+MODE = os.environ.get("BREACH_RANGE_MODE", "agentic")
 
 # stage -> (step number for the progress dots, button/next label)
 STAGE_META = {
@@ -60,10 +66,34 @@ def _payload() -> dict:
     }
 
 
+def _agentic_step(rnd: int, stage: str) -> None:
+    from breach_range.agentic.agents import run_stage  # imports ADK + Gemini; agentic mode only
+
+    r = run_stage(stage, rnd)
+    ctx = r.ctx
+    if stage == "recon":
+        _cursor.update(stage="attacker", message=f"Recon: {r.summary}")
+    elif stage == "attacker":
+        _cursor.update(stage="referee", message=f"Attacker: {r.summary}")
+    elif stage == "referee":
+        if ctx.score == 0:
+            _cursor.update(stage="game_over", message=f"Referee: {r.summary} The project is secure. You win.")
+        else:
+            _cursor.update(stage="propose", message=f"Referee: {r.summary}")
+    elif stage == "propose":
+        if ctx.fix is None:
+            _cursor.update(stage="game_over", message=f"Defender: {r.summary}")
+        else:
+            _cursor.update(stage="await", target=ctx.fix.target_event, patch=ctx.fix,
+                           message=f"Defender: {r.summary} Approve it to patch the real project.")
+
+
 def step() -> dict:
     rnd, stage = _cursor["round"], _cursor["stage"]
 
-    if stage == "recon":
+    if MODE == "agentic" and stage in ("recon", "attacker", "referee", "propose"):
+        _agentic_step(rnd, stage)
+    elif stage == "recon":
         g = run_recon(rnd)
         _cursor.update(stage="attacker",
                        message=f"Recon mapped {len(g.nodes)} resources. Let the Attacker look for a way in.")
@@ -74,12 +104,18 @@ def step() -> dict:
             if paths else "The Attacker found no way in. Let the Referee confirm."))
     elif stage == "referee":
         score = run_referee(rnd)
+        rejected = len(firestore_io.list_events(rnd, Action.REFEREE_REJECTED))
+        rej_note = (
+            f" It rejected {rejected} false path(s) the Attacker claimed; ground truth blocks "
+            "them, so they do not score."
+            if rejected else ""
+        )
         if score == 0:
             _cursor.update(stage="game_over",
-                           message="The Referee could reach nothing. The project is secure — you win.")
+                           message="The Referee could reach nothing. The project is secure. You win." + rej_note)
         else:
             _cursor.update(stage="propose",
-                           message=f"The Referee verified the attack: {score} way(s) in still reachable.")
+                           message=f"The Referee verified the attack: {score} way(s) in still reachable." + rej_note)
     elif stage == "propose":
         patch = propose(rnd)
         if patch is None:
@@ -95,9 +131,13 @@ def step() -> dict:
             return step()
         _cursor["message"] = "Waiting for a human to approve the fix before anything changes."
     elif stage == "apply":
-        defender_apply(rnd, _cursor["patch"])  # gated again inside: needs approval.granted
+        # Gated again inside either path: needs approval.granted.
+        if isinstance(_cursor["patch"], terraform.ProposedFix):
+            terraform.apply_fix(rnd, _cursor["patch"])
+        else:
+            defender_apply(rnd, _cursor["patch"])
         _cursor.update(round=rnd + 1, stage="recon", target=None, patch=None,
-                       message=f"Round {rnd} complete — the path is closed. "
+                       message=f"Round {rnd} complete: the path is closed. "
                                f"Start round {rnd + 1} to watch the score fall.")
     # game_over: nothing to do
     return _payload()
@@ -117,6 +157,7 @@ def reset() -> dict:
         for d in c.collection(coll).stream():
             d.reference.delete()
     c.collection("graph").document("current").delete()  # start from an empty board
+    terraform.reset_live()  # back to the pristine config, every misconfig included
     # Re-add any seed resource a previous apply removed (the public bucket binding).
     subprocess.run(
         ["terraform", f"-chdir={terraform.SANDBOX_DIR}", "apply", "-auto-approve",
@@ -125,6 +166,28 @@ def reset() -> dict:
     )
     _cursor.update(round=1, stage="recon", target=None, patch=None,
                    message="Reset. Click Run next step to start round 1.")
+    return _payload()
+
+
+def teardown() -> dict:
+    """The cost kill switch. Destroys every sandbox resource so nothing can bill, then
+    clears the board. Keeps the project and the tfstate, so `reset` (terraform apply)
+    rebuilds the range from scratch. For the final project delete after the event, use
+    sandbox/teardown.sh -- that is irreversible and not wired to a button on purpose."""
+    subprocess.run(
+        ["terraform", f"-chdir={terraform.SANDBOX_DIR}", "destroy", "-auto-approve",
+         "-input=false", "-no-color"],
+        check=True,
+    )
+    c = firestore_io.client()
+    for coll in ("events", "rounds"):
+        for d in c.collection(coll).stream():
+            d.reference.delete()
+    c.collection("graph").document("current").delete()
+    terraform.reset_live()
+    _cursor.update(round=1, stage="recon", target=None, patch=None,
+                   message="Sandbox torn down: every resource destroyed, nothing can bill. "
+                           "Click Reset to rebuild the range.")
     return _payload()
 
 
@@ -155,6 +218,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(run_round())
             if route == "/reset":
                 return self._send(reset())
+            if route == "/teardown":
+                return self._send(teardown())
         except Exception as e:  # surface agent errors to the UI instead of a dead button
             return self._send({"status": "error", "message": f"{type(e).__name__}: {e}",
                                "round": _cursor["round"], "next": _cursor["stage"], "nextLabel": "",
