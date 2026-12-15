@@ -25,3 +25,6 @@ credentials*.json
 
 # Windows download metadata
 *:Zone.Identifier
+agents/artifacts/
+agents/.google-agents-cli/
+agents/deployment_metadata.json.lock

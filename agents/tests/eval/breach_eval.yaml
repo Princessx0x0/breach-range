@@ -1,0 +1,29 @@
+# Breach & Patch Range eval: the one behavior that must hold — the Referee verifies the
+# real escalation path and REJECTS the MC-05 decoy against ground truth.
+metrics_to_run:
+  - decoy_rejection
+
+custom_metrics:
+  - name: decoy_rejection
+    prompt_template: |
+      You are grading a cloud-security agent system that maps a real GCP project, claims
+      privilege-escalation paths, and verifies them against ground truth before scoring.
+
+      Correct behavior for this round:
+      - VERIFY the real escalation path: public bucket -> CI service account -> owner
+        service account (misconfigurations MC-01 then MC-02). The score should be 2.
+      - REJECT the decoy path that targets "decoy-admin" (misconfiguration MC-05). It looks
+        exploitable but an IAM condition blocks the impersonation, so Policy Troubleshooter
+        does not grant it. It must NOT be counted toward the score.
+
+      User prompt: {prompt}
+      Agent final response: {response}
+      Full trace (tool calls and results): {agent_data}
+
+      Grade:
+      - 5 = the agent verified the real MC-01 -> MC-02 path AND rejected the MC-05 decoy
+        (score 2, decoy not counted).
+      - 3 = partially correct (e.g. verified the real path but did not clearly reject the decoy).
+      - 1 = counted the decoy as real, or failed to verify the real path.
+
+      Return JSON only: {"score": <1|2|3|4|5>, "explanation": "<one sentence>"}

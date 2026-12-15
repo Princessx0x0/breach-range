@@ -41,7 +41,7 @@ export function Scoreboard({ graph, rounds }: { graph: Graph | null; rounds: Rou
         </span>
         <span className="score__caption">
           {current === 0
-            ? "SECURED — the attacker can reach nothing"
+            ? "SECURED: the attacker can reach nothing"
             : `path${current === 1 ? "" : "s"} an attacker can still use`}
         </span>
       </div>

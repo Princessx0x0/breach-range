@@ -1,0 +1,13 @@
+# Build context hygiene for `gcloud run deploy` from the repo root (range engine).
+# Keep agents/breach_range and sandbox/ (needed); drop everything heavy/irrelevant.
+.git/
+**/.venv/
+**/__pycache__/
+**/*.pyc
+web/node_modules/
+web/.next/
+agents/artifacts/
+agents/.google-agents-cli/
+sandbox/.terraform/
+**/*.tfstate
+**/*.tfstate.backup

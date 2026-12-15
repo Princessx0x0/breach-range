@@ -2,3 +2,6 @@
 __pycache__/
 *.pyc
 *.egg-info/
+
+# agents-cli local run logs/metadata
+.google-agents-cli/

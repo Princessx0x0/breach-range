@@ -1,0 +1,10 @@
+# Build the range-engine image from the repo root (so agents/ + sandbox/ are in context)
+# using range-engine/Dockerfile. Pushed to Artifact Registry.
+#   gcloud builds submit --config range-engine/cloudbuild.yaml \
+#     --substitutions _IMAGE=us-central1-docker.pkg.dev/breach-range-1031/breach-range/range-engine:latest .
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-f", "range-engine/Dockerfile", "-t", "${_IMAGE}", "."]
+images: ["${_IMAGE}"]
+options:
+  machineType: E2_HIGHCPU_8

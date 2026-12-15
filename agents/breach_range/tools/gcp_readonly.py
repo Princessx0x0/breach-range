@@ -8,17 +8,60 @@ Policy Troubleshooter and Connectivity Tests (added in tools/verify.py for step 
 from __future__ import annotations
 
 import functools
+import threading
 from typing import Any
 
+import google.auth
 import googleapiclient.discovery
+from google.api_core.client_options import ClientOptions
 
 from breach_range.shared.config import PROJECT_ID
 
 
 @functools.lru_cache(maxsize=None)
+def _credentials():
+    """Application Default Credentials with the cloud-platform scope.
+
+    Passed explicitly to every discovery client. Locally this is the developer's ADC; on
+    Agent Runtime it is the deployed runtime identity from the metadata server. The
+    discovery library's implicit credential lookup does NOT resolve the runtime identity
+    inside the Agent Runtime container (calls come back 401 UNAUTHENTICATED), so we fetch
+    and attach credentials ourselves, with the scope the Google APIs require."""
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    # Pin the billing/quota project ON the credentials. Passing explicit creds otherwise lets
+    # their own quota_project (a developer's default, e.g. a travel project) become the API
+    # consumer, which 403s on niche APIs like Policy Troubleshooter. with_quota_project makes
+    # the sandbox the consumer, matching the client_options pin below.
+    if hasattr(creds, "with_quota_project"):
+        creds = creds.with_quota_project(PROJECT_ID)
+    return creds
+
+
+_local = threading.local()
+
+
 def _svc(name: str, version: str):
+    # One client per thread: the discovery client's httplib2 transport is not thread-safe,
+    # and the agentic tools read several resources in parallel.
+    cache = getattr(_local, "svcs", None)
+    if cache is None:
+        cache = _local.svcs = {}
+    if (name, version) not in cache:
+        cache[(name, version)] = _build(name, version)
+    return cache[(name, version)]
+
+
+def _build(name: str, version: str):
     # cache_discovery=False avoids noisy file-cache warnings under WSL.
-    return googleapiclient.discovery.build(name, version, cache_discovery=False)
+    # Pin the quota/billing project to the sandbox. Otherwise these calls bill
+    # ADC's quota_project_id (a developer's default project), where niche APIs
+    # like Policy Troubleshooter are disabled -> 403 SERVICE_DISABLED. The agent
+    # SAs set this correctly in production; this keeps local runs honest too.
+    return googleapiclient.discovery.build(
+        name, version, cache_discovery=False,
+        credentials=_credentials(),
+        client_options=ClientOptions(quota_project_id=PROJECT_ID),
+    )
 
 
 # --- IAM: service accounts, their keys, and per-SA policies --------------
@@ -42,10 +85,16 @@ def list_sa_keys(sa_email: str) -> list[dict[str, Any]]:
 
 
 def get_sa_iam_policy(sa_email: str) -> dict[str, Any]:
-    """IAM policy ON a service account resource (who can impersonate / create tokens)."""
+    """IAM policy ON a service account resource (who can impersonate / create tokens).
+
+    Reads at policy version 3 so conditional bindings are returned rather than dropped.
+    The MC-05 decoy's tokenCreator grant carries an always-false condition: Recon must
+    see the binding (so the Attacker claims the path) even though the Referee's Policy
+    Troubleshooter will later find the condition blocks it."""
     svc = _svc("iam", "v1")
     return svc.projects().serviceAccounts().getIamPolicy(
-        resource=f"projects/{PROJECT_ID}/serviceAccounts/{sa_email}"
+        resource=f"projects/{PROJECT_ID}/serviceAccounts/{sa_email}",
+        options_requestedPolicyVersion=3,
     ).execute()
 
 

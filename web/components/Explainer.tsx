@@ -14,7 +14,7 @@ export function Explainer() {
         <li><b>Recon</b> maps the project into a graph of resources.</li>
         <li><b>Attacker</b> chains misconfigurations into a path to power.</li>
         <li><b>Referee</b> re-checks each path for real, so the score is honest.</li>
-        <li><b>Defender</b> proposes a fix — you approve it before it runs.</li>
+        <li><b>Defender</b> proposes a fix, and you approve it before it runs.</li>
       </ol>
       <p className="explainer__foot">
         The number is how many ways an attacker can still reach power. The game is won when
