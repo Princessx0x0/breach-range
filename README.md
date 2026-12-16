@@ -1,6 +1,6 @@
 # Breach Range
 
-**I built a security game where four agents attack and defend a deliberately misconfigured Google Cloud project, and the one that keeps score is not allowed to trust the attacker.**
+**I built a security game where four Gemini agents attack and defend a deliberately misconfigured Google Cloud project, and the one that keeps score is not allowed to trust the attacker.**
 
 A public bucket leaks a service-account key. That key can mint tokens for a project owner. Recon maps it, the Attacker claims the path, the Referee re-checks every link against live GCP, and the Defender proposes a Terraform fix that **cannot run until a human clicks approve**. Round by round, the attack graph goes dark.
 
@@ -11,7 +11,7 @@ A public bucket leaks a service-account key. That key can mint tokens for a proj
 ![Control room](docs/control-room-2.png)
 
 
-**Stack:** Google Cloud (IAM, Cloud Storage, Firestore, Policy Troubleshooter, Network Management / Connectivity Tests, Org Policy, Billing Budgets) · Terraform · Python · Next.js 16 + React 19 · Cytoscape.js · CopilotKit
+**Stack:** Gemini (Flash + Pro) · Google ADK · Vertex AI Agent Runtime · Cloud Run · Firestore · IAM, Cloud Storage, Policy Troubleshooter, Connectivity Tests, Org Policy, Billing Budgets · Terraform · Python (FastAPI) · Next.js 16 + React 19 · Cytoscape.js
 
 ---
 
@@ -21,10 +21,11 @@ A public bucket leaks a service-account key. That key can mint tokens for a proj
 |---|---|
 | Agents, each with its own service account | **4** (Recon, Attacker, Referee, Defender) |
 | Agents that can change the project | **1**, and only after a human approves |
-| Seeded misconfigurations in the live demo | **2** chained (public bucket → key → owner) + **1** decoy the Referee rejects |
+| Seeded misconfigurations in the live demo | **2** chained (public bucket → key → owner) + **1** decoy the Referee rejects (`seed_level = 5`) |
 | Score across the demo | **2 → 0** in two rounds |
 | Working credentials an outsider could take from the "leak" | **0** (the key is disabled and the leaked file has no private key) |
-| Unit tests on the scoring and approval gate | **13** |
+| Unit tests on the guardrails, scoring and approval gate | **29** |
+| Agents deployed to Vertex AI Agent Runtime | the morning of the hackathon (31 Oct) |
 | Build time | **13 days**, alongside my DevCamp agent project |
 | Cost | ~£14 |
 
@@ -37,6 +38,8 @@ Recon ──► Attacker ──► Referee ──► Defender ──► (human a
  reads      claims       verifies     proposes       applies
  GCP        paths        for real     a patch        the patch
 ```
+
+Each agent is a Gemini model that decides which tools to call and in what order. What it is *allowed* to do is decided by those tools, in code.
 
 1. **Recon** reads the sandbox project (service accounts, IAM policies, buckets and their objects) and writes an attack graph to Firestore: nodes are resources, edges are "this can reach that".
 2. **Attacker** walks the graph from anything an outsider can touch (a public bucket, an exposed instance) to anything holding `roles/owner` or `roles/editor`, and claims every path it finds.
@@ -58,20 +61,36 @@ The game ends when the Referee can reach nothing.
 ![Architecture](docs/architecture.png)
 
 
+- **Agents (Vertex AI Agent Runtime):** four ADK `LlmAgent`s behind a small router that runs exactly one agent per step. Flash for Recon and Referee (structured, high-volume), Pro for the Attacker and Defender (harder reasoning). Their tools are thin proxies: every call goes back to the range engine.
+- **Range engine (Cloud Run, private):** a FastAPI service that does the privileged work: authenticated GCP reads, Policy Troubleshooter and Connectivity Tests, and Terraform. It holds the credentials and every guardrail, and only runs the tools that belong to the step in progress. One always-on instance, invoked only with an ID token.
 - **Sandbox project:** a throwaway GCP project built by `bootstrap.sh` with a budget alert, its own Firestore database and a versioned, non-public Terraform state bucket. `teardown.sh` deletes it.
 - **Seeded misconfigurations:** Terraform in `sandbox/seed/`. Every planted resource carries a `misconfig=mc-0N` label, so the graph is tagged from ground truth, never guessed.
-- **Agents:** Python, one module each, all writing through a single Firestore module.
 - **State:** Firestore. `graph/current` is the live graph. `events` is an append-only log of every action.
 
 ### Why Firestore is the source of truth
 I started on Google's Agent Development Kit (ADK) and hit a wall: at the time, its streaming was built for **one human talking to one agent**, not for several agents handing work to each other while a dashboard watches. Rather than fight the stream, I took it off the critical path. Every agent reads its input from Firestore and writes its result back, and the dashboard listens to Firestore directly. No agent depends on another agent's stream, and if a connection drops mid-demo, the graph and the score keep moving. This was the decision the judges asked about most.
-- **Control room:** Next.js reading Firestore through real-time listeners. A small step runner lets me advance one agent at a time while I narrate.
+- **Control room (Cloud Run):** Next.js reading Firestore through real-time listeners, with buttons that advance the game one agent at a time so I can narrate.
+- **Fallback:** `BREACH_RANGE_MODE=deterministic` swaps the Gemini agents for fixed-logic versions of the same four roles, in case the models misbehave before a demo.
 
 ---
 
 ## Security design decisions
 
-### 1. The scorekeeper never trusts the attacker
+### 1. The model reasons, the code decides
+**Decision:** Every agent is free to choose its own tool calls, but each tool checks what it's given before anything is written.
+**Why:** A prompt is a suggestion. If the only thing stopping the Defender from deleting a bucket is a sentence in its instructions, that's not a control.
+**Proof:**
+| Agent | What the tool refuses |
+|---|---|
+| Recon | An edge that doesn't exist: every recorded edge is re-checked against GCP before it enters the graph, and misconfig tags come from seed labels, never the model |
+| Attacker | A claim whose edges don't connect, that doesn't start somewhere an outsider can reach, or doesn't end at owner/editor |
+| Referee | A ruling that doesn't match its checks: `verified` needs every edge checked and passing, `rejected` needs a check that failed |
+| Defender | Any fix that fails `terraform validate` / `plan`, creates or replaces anything, touches anything outside the seeded misconfigs, or changes more than 2 resources |
+| Everyone | Calling another step's tools: during the Attacker's turn, the engine won't run Recon's GCP reads or the Defender's Terraform |
+
+These are covered by `test_agentic_guards.py` (16 tests).
+
+### 2. The scorekeeper never trusts the attacker
 **Decision:** The Referee reads *what* the Attacker claimed, then re-derives *whether it's true* with its own read-only checks.
 **Why:** An agent that marks its own homework proves nothing. If the score drops, it should be because a separate agent went back to the real config and could no longer get through.
 **Proof:**
@@ -84,40 +103,40 @@ I started on Google's Agent Development Kit (ADK) and hit a wall: at the time, i
 
 Each verdict is written to the event log *with the reason*, so the audit trail says why, not just what.
 
-### 2. Allow policies aren't the whole truth
-**Decision:** Recon and the Attacker reason over **allow** bindings only. The Referee asks Policy Troubleshooter, which evaluates **allow and deny** together.
-**Why:** In real GCP, a deny policy can block a permission that an allow binding seems to grant. Reading `getIamPolicy` alone gives you false positives. Keeping the Attacker greedy surfaces every *possible* path; the Referee's job is to catch the ones that aren't real.
-**Proof:** the demo included a decoy (MC-05): a path that looks exploitable on paper, but a deny policy blocks the final step. The Attacker claimed it, and the Referee rejected it live (screenshot above). I built the decoy directly in the sandbox project during the hackathon, so it isn't in `sandbox/seed/` yet.
+### 3. Allow policies aren't the whole truth
+**Decision:** Recon and the Attacker reason over the **bindings** they can see. The Referee asks Policy Troubleshooter, which evaluates the whole picture: allow and deny policies, and IAM **conditions**.
+**Why:** In real GCP, a binding can look like it grants a permission while a condition or a deny policy stops it from ever applying. Reading `getIamPolicy` alone gives you false positives. Keeping the Attacker greedy surfaces every *possible* path; the Referee's job is to catch the ones that aren't real.
+**Proof:** the demo included a decoy (MC-05). `ci-deployer` appears to hold `tokenCreator` on a `decoy-admin` account with `roles/editor`, but the binding carries an IAM condition that is always false (`request.time < 2000-01-01`), so it never applies. Recon reads the policy at version 3 so the conditional binding isn't silently dropped, the Attacker claims the path, and the Referee's Troubleshooter check rejects it (screenshot above).
 
-### 3. Human approval is enforced in code, not in a prompt
-**Decision:** The Defender's write tool (`tools/terraform.py`) looks for an `approval.granted` event for that exact path **before** it runs anything, and refuses otherwise.
-**Why:** If the gate lived in instructions, the right wording could talk the system past it. In code, there's no wording that works.
+### 4. Human approval is enforced in code, not in a prompt
+**Decision:** The Defender writes a revised Terraform file. The engine validates and plans it, and the **exact plan file that passed the guardrail** is what a human approves. Applying looks for an `approval.granted` event for that path first, and refuses otherwise.
+**Why:** If the gate lived in instructions, the right wording could talk the system past it. In code, there's no wording that works. Approving a plan (not a description of one) means what I approved is exactly what runs.
 **Proof:** `test_apply_refused_without_approval`. And the approval API refuses to approve anything that was never proposed (`409`).
 
-### 4. One service account per agent
-| Agent | Service account | Can read | Can write GCP? |
+### 5. The agents never hold write access
+| Who | Runs as | Can read | Can write GCP? |
 |---|---|---|---|
-| Recon | `recon-agent` | Viewer + IAM Security Reviewer | ❌ |
-| Attacker | `attacker-agent` | **Firestore only. No GCP access at all.** | ❌ |
-| Referee | `referee-agent` | Same as Recon + Connectivity Tests | ❌ |
-| Defender | `defender-agent` | Scoped admin roles in the sandbox only | ✅ after approval |
+| Agents on Agent Runtime | Agent Runtime identity | Viewer, IAM Security Reviewer, Connectivity Tests, Firestore | ❌ write roles deliberately not granted |
+| Attacker's tools | (via the engine) | **The Firestore graph only. No GCP access at all.** | ❌ |
+| Range engine | `range-engine` SA, private Cloud Run | Same reads | ✅ only an approved plan, only in the sandbox |
+| Dashboard | `breach-range-web` SA | Firestore | Only `approval.granted` events, and `run.invoker` on the engine |
 
 The Attacker having zero cloud permissions is my favourite line in this table. It can only reason over the map Recon drew.
 
-### 5. A realistic leak that can't actually be used
+### 6. A realistic leak that can't actually be used
 **Decision:** The "leaked key" is a real key on a real service account, but it's **disabled the moment Terraform creates it**, and the file in the public bucket carries a redacted private key.
 **Why:** The agents need a genuine key resource and a genuine `allUsers` binding to reason about. Nobody on the internet should get a working path to owner because I entered a hackathon.
 
-### 6. Org guardrails: punch the smallest hole, then close it
+### 7. Org guardrails: punch the smallest hole, then close it
 **Decision:** My org blocks service-account key creation and `allUsers` bindings, which is exactly what MC-01 needs. `org-exceptions.sh` adds **project-level** exceptions for the sandbox only, and `--undo` removes them.
 **Why:** Turning off an org policy for the whole org to make a demo work is how demos become incidents.
 
-### 7. The event log is append-only
+### 8. The event log is append-only
 **Decision:** There is no update or delete function for events. Corrections are new events. Browsers can read the game state but can't write to Firestore at all (`firestore.rules`).
 **Why:** The log is the audit trail. Cloud Audit Logs on the sandbox give a second, independent record of what the Defender actually changed.
 
-### 8. The smallest fix that breaks the chain
-**Decision:** The Defender patches the **entry** misconfiguration of the highest-impact path, by removing exactly one Terraform resource.
+### 9. The smallest fix that breaks the chain
+**Decision:** The Defender patches the **entry** misconfiguration of the highest-impact path, by removing the one Terraform block that creates it. The plan guardrail caps any fix at two changed resources.
 **Why:** Cutting the first edge denies an outsider the whole chain in one change. Over-broad patches that break legitimate access are the most common failure in real remediation.
 
 ---
@@ -147,6 +166,9 @@ I presented a **screen recording** of a full run rather than going live. Recon r
 | Terraform couldn't plant MC-01 | Org policies blocked key creation and `allUsers` (the guardrails doing their job) | Project-scoped exceptions with an undo script |
 | The first dashboard had live data and dead buttons | The UI read Firestore but nothing could drive the agents | A local step runner + a status banner that narrates each step in plain English |
 | The calm design "read as underwhelming" on a projector | I reused my travel app's editorial style | A dark console where colour tracks the phase: mapping, threat, verifying, secured |
+| The agents couldn't do the privileged work inside Agent Runtime | Credentials and the Terraform binary don't fit cleanly in the runtime container | Split it: Agent Runtime does the reasoning, a private range engine on Cloud Run holds the credentials, Terraform and guardrails, and the agents' tools call it |
+| The dashboard couldn't reach the private engine | The engine refuses unauthenticated calls (on purpose) | The dashboard mints an ID token from its own service account, which holds `run.invoker` on the engine |
+| An agent sometimes stopped before finishing its job | LLMs end turns early | The engine tells it once what's missing, then fails the step loudly instead of carrying on with half a result |
 | A live run was too slow for a stage | Recon reading live GCP and Terraform applying the fix each take a while | Recorded a full run and presented the recording. Nothing broke on the day |
 
 ---
@@ -155,7 +177,8 @@ I presented a **screen recording** of a full run rather than going live. Recon r
 
 - **Separation of duties is an architecture, not a slide.** The strongest governance control here is that the agent that finds problems can't fix them, the one that fixes them can't approve itself, and the one that scores them can't be lied to.
 - **`getIamPolicy` tells you what's allowed, not what's possible.** Policy Troubleshooter is the difference between "there's a binding" and "this principal can actually do it".
-- **Deterministic beats clever when people are watching.** The path-finding and verification are plain graph traversal and real API calls, so the demo claimed the same paths every run.
+- **Let the model choose, let the code decide.** Gemini picks the tool calls; plain code checks every claim, ruling and plan. That's what made it safe to give an LLM a Terraform tool.
+- **Keep a deterministic fallback.** The same four roles in fixed logic meant a bad model day couldn't sink the demo.
 - **Org policies are friends.** Two of them stopped me planting a public key. That's what they're for.
 - **Breaking the first link is usually enough.** One approved change closed the whole chain.
 
@@ -163,11 +186,10 @@ I presented a **screen recording** of a full run rather than going live. Recon r
 
 ## What I'd do next
 
-- **Put an identity in front of the approve button.** The approval route checks that a patch was proposed, but not *who* is approving. Next step: Identity-Aware Proxy or Firebase Auth, with the approver's identity written into the event.
+- **Put an identity in front of the approve button.** The dashboard is public and the approval route checks that a fix was proposed, but not *who* is approving. Next step: Identity-Aware Proxy in front of the dashboard, with the approver's identity written into the event.
 - **Score insider paths too.** After round 1, `ci-deployer` can still impersonate the owner. It's no longer reachable from outside, so the score is 0, but it's still a risk. A second scoring mode for "assumed breach" would surface it.
-- **Tighter Defender roles.** `iam.securityAdmin` + `storage.admin` + `compute.securityAdmin` is scoped to the sandbox but still broad. Custom roles with only the permissions the patches need.
-- **Run every agent as its own service account.** The per-agent accounts exist in Terraform; the local runner uses one set of credentials. Service-account impersonation per agent would make the table above true at runtime, not just on paper.
-- **Codify the decoy:** move MC-05 from the console into `sandbox/seed/`, so the whole range rebuilds from Terraform.
+- **Split the engine's identity.** The range engine's service account holds the union of every role (read, verify and write), and the per-agent accounts in `sandbox/iam` aren't used at runtime yet. Next: impersonate a read-only account for Recon/Referee tools and a write account only for an approved apply, with custom roles instead of `securityAdmin` / `storage.admin`.
+- **Publish the eval scores.** There's an LLM-as-judge eval (`tests/eval/breach_eval.yaml`) that checks the Referee verifies the real path and rejects the decoy. Next: run it across model and prompt changes and report the numbers.
 - **More misconfigurations:** the open SSH firewall rule (MC-03) and the over-privileged VM (MC-04).
 - **Faster rounds:** cache the Recon graph within a round and apply patches in the background, so it can run live instead of from a recording.
 - **Gray-box mode:** start the Attacker from one stolen low-privilege credential and see how far it gets.
@@ -179,9 +201,12 @@ Breach Range is the safe, config-only version of a pentesting tool I'm building.
 
 ## Repo layout
 ```
-sandbox/            bootstrap, org exceptions, teardown, Terraform (per-agent IAM + seeded misconfigs)
-agents/             Recon, Attacker, Referee, Defender + read-only GCP tools, verify, terraform write tool
-agents/tests/       scoring, path-finding, approval gate, schema drift
+sandbox/            bootstrap, org exceptions, service-account scripts, teardown, Terraform (seeded misconfigs)
+agents/             the Gemini agents (agentic/), the ADK app for Agent Runtime (agent.py),
+                    the range engine (range_engine.py), verify + Terraform guardrails (tools/)
+agents/tests/       guardrails, scoring, path-finding, approval gate, schema drift, eval
+range-engine/       Dockerfile + Cloud Build for the engine
+deploy.sh           deploys Agent Runtime, the engine and the dashboard
 web/                Next.js control room (graph, threat meter, event feed, patch diff, approval)
 firestore-schema.json   the data contract both sides follow
 firestore.rules         read-only to browsers, no client writes
@@ -194,13 +219,14 @@ firestore.rules         read-only to browsers, no client writes
 PROJECT_ID=<your-sandbox> BILLING_ACCOUNT=<id> ./sandbox/bootstrap.sh
 terraform -chdir=sandbox init && terraform -chdir=sandbox apply
 
-# 2. Step runner
+# 2a. Run locally: step runner + control room
 cd agents && pip install -e .[dev] && python -m breach_range.control
-
-# 3. Control room
 cd web && cp .env.example .env.local && npm install && npm run dev
 
-# 4. When you're done
+# 2b. Or deploy everything (Agent Runtime, range engine, dashboard)
+./deploy.sh
+
+# 3. When you're done
 PROJECT_ID=<your-sandbox> ./sandbox/teardown.sh
 ```
 </details>
